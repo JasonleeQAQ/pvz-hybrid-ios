@@ -8,36 +8,60 @@ on:
         required: true
         type: string
       version:
-        description: 'Version tag (e.g. 0.25.5)'
-        required: false
-        default: '0.25.5'
+        description: 'Version tag (e.g. 0.27)'
+        required: true
         type: string
+      trigger_build:
+        description: 'Automatically trigger build-ipa.yml after upload'
+        required: false
+        default: true
+        type: boolean
+      force_recover:
+        description: 'Pass force_recover to build-ipa.yml'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   upload:
-    runs-on: macos-26
+    # 纯下载/上传，不需要 macOS：Linux runner 启动更快，且不占 macOS 配额
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+      - name: Normalize version
+        id: normver
+        run: |
+          VER="${{ inputs.version }}"
+          echo "raw=${VER#v}" >> "$GITHUB_OUTPUT"
 
       - name: Download ZIP from source URL
         run: |
-          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 --continue-at - --output source.zip "${{ github.event.inputs.source_url }}"
-          ls -la source.zip
-          echo "Download complete: $(stat -f%z source.zip) bytes"
+          set -euo pipefail
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 --continue-at - --output source.zip "${{ inputs.source_url }}"
+          echo "Download complete: $(stat -c%s source.zip) bytes"
+          # 快速完整性检查：确认是可读的 ZIP 且含 .pck（7z 支持 Deflate64）
+          7z l source.zip | grep -q '\.pck' || { echo "ERROR: source.zip has no .pck or is corrupted"; 7z l source.zip | tail -20; exit 1; }
+          sha256sum source.zip
 
       - name: Create Release and upload ZIP
         env:
           GH_TOKEN: ${{ secrets.PAT }}
         run: |
-          RELEASE_TAG="v${{ github.event.inputs.version }}"
-          # Create release if it doesn't exist
-          if ! gh release view "$RELEASE_TAG" &>/dev/null; then
+          set -euo pipefail
+          RELEASE_TAG="v${{ steps.normver.outputs.raw }}"
+          if ! gh release view "$RELEASE_TAG" -R "${{ github.repository }}" &>/dev/null; then
             echo "Creating release $RELEASE_TAG..."
-            gh release create "$RELEASE_TAG" --title "Source $RELEASE_TAG" --notes "Source ZIP for $RELEASE_TAG"
+            gh release create "$RELEASE_TAG" -R "${{ github.repository }}" --title "Source $RELEASE_TAG" --notes "Source ZIP for $RELEASE_TAG"
           fi
-          # Upload ZIP (overwrite if exists)
-          gh release upload "$RELEASE_TAG" "source.zip" --clobber
-          echo "Uploaded source.zip to release $RELEASE_TAG"
-          # Get the download URL
+          gh release upload "$RELEASE_TAG" "source.zip" -R "${{ github.repository }}" --clobber
           echo "Download URL: https://github.com/${{ github.repository }}/releases/download/$RELEASE_TAG/source.zip"
+
+      - name: Trigger build-ipa.yml
+        if: inputs.trigger_build
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+          gh workflow run build-ipa.yml -R "${{ github.repository }}" --ref "${{ github.ref_name }}" \
+            -f version="${{ steps.normver.outputs.raw }}" \
+            -f force_recover="${{ inputs.force_recover }}"
+          echo "build-ipa.yml dispatched for v${{ steps.normver.outputs.raw }}"

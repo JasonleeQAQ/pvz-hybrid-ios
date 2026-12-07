@@ -9,7 +9,9 @@ lines = [
     "advanced_options=false",
     "dedicated_server=false",
     'custom_features=""',
-    'export_filter="all_resources"',
+    # 资源由 PCKPacker 完整 pck 替换，Godot 只需生成 project.binary，不转换 2 万个资源
+    'export_filter="resources"',
+    'export_files=PackedStringArray()',
     'include_filter=""',
     'exclude_filter="*.cs"',
     'export_path="../PlantsVsZombiesHybrid.xcodeproj"',
@@ -50,6 +52,8 @@ lines = [
     "capabilities/performance_a12=false",
     "user_data/accessible_files_directories=PackedStringArray()",
     'architecture/target="arm64"',
+    # 只生成 Xcode 工程，不跑 Godot 内置 xcodebuild archive（未签名必失败，白耗时）
+    "application/export_project_only=true",
     "application/export_method_debug=0",
     "application/export_method_release=0",
     'application/code_sign_identity_debug=""',

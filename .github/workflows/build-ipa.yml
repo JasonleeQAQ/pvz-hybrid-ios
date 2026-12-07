@@ -14,9 +14,8 @@ on:
         default: 'com.plantsvszombies.hybrid'
         type: string
       version:
-        description: 'Version number'
-        required: false
-        default: '0.25.5'
+        description: 'Version number (must match Release tag, e.g. 0.27)'
+        required: true
         type: string
       team_id:
         description: 'Apple Developer Team ID (10 chars, use AAAAAAAAAA for unsigned)'
@@ -28,10 +27,20 @@ on:
         required: false
         default: false
         type: boolean
+      gdre_version:
+        description: 'GDRE tag to use (empty = latest release)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: build-ipa-${{ inputs.version }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -48,15 +57,39 @@ jobs:
       # ========== 获取 GDRE 最新版本（用于缓存 key） ==========
       - name: 获取 GDRE 最新版本
         id: gdre-version-check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          GDRE_VER=$(curl -s --max-time 10 https://api.github.com/repos/GDRETools/gdsdecomp/releases/latest | \
-            python3 -c "import json,sys; d=json.load(sys.stdin); print(d['tag_name'])" 2>/dev/null || echo "")
+          # 可通过输入固定版本（可复现构建）；否则用带 token 的 API 查询最新版（避免匿名限流回退）
+          GDRE_VER="${{ inputs.gdre_version }}"
+          if [ -z "$GDRE_VER" ]; then
+            GDRE_VER=$(curl -s --max-time 10 -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/GDRETools/gdsdecomp/releases/latest | \
+              python3 -c "import json,sys; d=json.load(sys.stdin); print(d['tag_name'])" 2>/dev/null || echo "")
+          fi
           if [ -z "$GDRE_VER" ]; then
             GDRE_VER="v2.6.3"
             echo "WARNING: GitHub API unavailable, using fallback GDRE version $GDRE_VER"
           fi
           echo "gdre_version=$GDRE_VER" >> "$GITHUB_OUTPUT"
           echo "GDRE latest: $GDRE_VER"
+
+      # ========== source.zip 身份（缓存 key 用，替代 github.sha） ==========
+      # 旧 key 含 github.sha：任何一次提交都会让 GDRE 提取缓存失效。
+      # 提取产物只取决于 source.zip 本身 + GDRE 版本，用 Release 资产 id+size 作为指纹。
+      - name: Resolve source.zip identity
+        id: srcid
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ID=$(gh api "repos/${{ github.repository }}/releases/tags/v${{ steps.normver.outputs.raw }}" \
+            --jq '.assets[] | select(.name=="source.zip") | "\(.id)-\(.size)"')
+          if [ -z "$ID" ]; then
+            echo "ERROR: Release v${{ steps.normver.outputs.raw }} has no source.zip (run upload-source.yml first)"
+            exit 1
+          fi
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "source.zip asset: $ID"
 
       # ========== 断点恢复：尝试拉取上次 extract 产物 ==========
       - name: 拉取阶段1-GDRE提取产物
@@ -65,7 +98,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: recovered/
-          key: gdre-extract-${{ runner.os }}-${{ steps.normver.outputs.raw }}-${{ steps.gdre-version-check.outputs.gdre_version }}-${{ github.sha }}
+          key: gdre-extract-v2-${{ runner.os }}-${{ steps.srcid.outputs.id }}-${{ steps.gdre-version-check.outputs.gdre_version }}
 
       # ========== 判断缓存是否有效 ==========
       - name: 判断缓存是否有效
@@ -75,9 +108,10 @@ jobs:
           if [ "$CACHE_HIT" = "true" ]; then
             echo "valid=true" >> "$GITHUB_OUTPUT"
             echo "Exact cache hit, good"
-          elif [ -d recovered ] && [ -f "recovered/project.godot" ]; then
+          elif [ -f recovered/.godot/uid_cache.bin ] && [ -d recovered/.prebuilt ] && \
+               { [ -f recovered/project.binary ] || [ -f recovered/project.godot ]; }; then
             echo "valid=true" >> "$GITHUB_OUTPUT"
-            echo "Cache restored via restore-keys (recovered/ exists)"
+            echo "Cache restored (recovered/ complete)"
           else
             echo "valid=false" >> "$GITHUB_OUTPUT"
             echo "No cache, need to download and extract"
@@ -135,6 +169,9 @@ jobs:
           fi
           echo "Found PCK: $PCK"
           mkdir -p recovered
+          # PCK 头 offset 8..20 = engine major/minor/patch，写入缓存供版本探测使用
+          python3 -c "import struct,sys;d=open(sys.argv[1],'rb').read(20);print('%d.%d.%d'%struct.unpack('<III',d[8:20]))" "$PCK" > recovered/.engine_version
+          echo "PCK engine version: $(cat recovered/.engine_version)"
           GDRE_BIN="gdre_extracted/Godot RE Tools.app/Contents/MacOS/Godot RE Tools"
           echo "=== Running GDRE --extract ==="
           "$GDRE_BIN" --extract="$PCK" --output=recovered/ 2>&1 | tail -30
@@ -217,10 +254,10 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: recovered/
-          key: gdre-extract-${{ runner.os }}-${{ steps.normver.outputs.raw }}-${{ steps.gdre-version-check.outputs.gdre_version }}-${{ github.sha }}
+          key: gdre-extract-v2-${{ runner.os }}-${{ steps.srcid.outputs.id }}-${{ steps.gdre-version-check.outputs.gdre_version }}
 
-      - name: 保存阶段1产物（失败也保存）
-        if: always() && (steps.cache-valid.outputs.valid != 'true')
+      - name: 保存阶段1产物（仅失败时，供排查）
+        if: failure() && (steps.cache-valid.outputs.valid != 'true')
         uses: actions/upload-artifact@v6
         with:
           name: stage-extracted
@@ -232,13 +269,13 @@ jobs:
         id: detect
         run: |
           set -euo pipefail
-          # 从 project.godot 读 Godot 版本
+          # 旧实现用 grep -oP（macOS BSD grep 不支持）读 project.godot（此时尚不存在），
+          # 实际永远回退到硬编码 4.7.0。现改为读 extract 阶段从 PCK 头记录的引擎版本。
           GODOT_VER="4.7.0"
-          if [ -f "recovered/project.godot" ]; then
-            DETECTED=$(grep -i '^config/features=' recovered/project.godot | grep -oP '"[0-9]+\.[0-9]+' | head -1 | tr -d '"' || true)
-            if [ -n "$DETECTED" ]; then
-              GODOT_VER="$DETECTED"
-            fi
+          if [ -s recovered/.engine_version ]; then
+            GODOT_VER="$(tr -d '[:space:]' < recovered/.engine_version)"
+          else
+            echo "WARNING: recovered/.engine_version missing, fallback $GODOT_VER"
           fi
           GODOT_STABLE="${GODOT_VER}-stable"
           echo "godot_version=$GODOT_STABLE" >> $GITHUB_OUTPUT
@@ -253,6 +290,12 @@ jobs:
         with:
           dotnet-version: '9.0.x'
 
+      - name: Restore NuGet package cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ steps.detect.outputs.godot_version }}-net9-ios-v1
+
       - name: Install .NET iOS Workload
         run: |
           dotnet workload install ios
@@ -260,7 +303,7 @@ jobs:
 
       - name: Generate export_presets.cfg
         run: |
-          python3 .github/workflows/generate_presets.py "${{ github.event.inputs.app_name }}" "${{ github.event.inputs.bundle_id }}" "${{ github.event.inputs.version }}" "${{ github.event.inputs.team_id }}"
+          python3 .github/workflows/generate_presets.py "${{ github.event.inputs.app_name }}" "${{ github.event.inputs.bundle_id }}" "${{ steps.normver.outputs.raw }}" "${{ github.event.inputs.team_id }}"
 
       - name: Install Godot
         id: godot-cache
@@ -276,7 +319,7 @@ jobs:
           GODOT_VER="${{ steps.detect.outputs.godot_version }}"
           GODOT_VER_CDN="${GODOT_VER%.0-stable}-stable"
           echo "Downloading Godot $GODOT_VER Mono (CDN: $GODOT_VER_CDN)"
-          curl -L -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VER_CDN}/Godot_v${GODOT_VER_CDN}_mono_macos.universal.zip"
+          curl -fL --retry 3 -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VER_CDN}/Godot_v${GODOT_VER_CDN}_mono_macos.universal.zip"
           unzip -q godot.zip -d godot_extracted
           mv godot_extracted/Godot_mono.app $HOME/Godot.app
           GODOT="$HOME/Godot.app/Contents/MacOS"
@@ -304,19 +347,33 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve export templates dir
+        id: tpl
+        run: |
+          GODOT_VER="${{ steps.detect.outputs.godot_version }}"
+          GODOT_VER_CDN="${GODOT_VER%.0-stable}-stable"
+          echo "cdn=$GODOT_VER_CDN" >> "$GITHUB_OUTPUT"
+          echo "dir=$HOME/Library/Application Support/Godot/export_templates/${GODOT_VER_CDN/-/.}.mono" >> "$GITHUB_OUTPUT"
+
+      # 全平台模板 tpz ~1GB，但 iOS 导出只需要 ios.zip + version.txt：只解压/缓存这两个文件
+      - name: Restore iOS export templates cache
+        id: tpl-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.tpl.outputs.dir }}
+          key: godot-ios-templates-${{ steps.tpl.outputs.cdn }}-mono-v1
+
       - name: Install iOS export templates
+        if: steps.tpl-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          GODOT_VER="${{ steps.detect.outputs.godot_version }}"
-          echo "Downloading export templates for Godot $GODOT_VER"
-          GODOT_VER_CDN="${GODOT_VER%.0-stable}-stable"
-          curl -L -o templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_VER_CDN}/Godot_v${GODOT_VER_CDN}_mono_export_templates.tpz"
-          TEMPLATES_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VER_CDN/-/.}.mono"
+          GODOT_VER_CDN="${{ steps.tpl.outputs.cdn }}"
+          TEMPLATES_DIR="${{ steps.tpl.outputs.dir }}"
+          curl -fL --retry 3 -o templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_VER_CDN}/Godot_v${GODOT_VER_CDN}_mono_export_templates.tpz"
           mkdir -p "$TEMPLATES_DIR"
-          unzip -q templates.tpz -d /tmp/templates_extract
-          cp -r /tmp/templates_extract/templates/* "$TEMPLATES_DIR/"
-          echo "Templates installed"
-          ls "$TEMPLATES_DIR/"
+          unzip -q -j -o templates.tpz 'templates/ios.zip' 'templates/version.txt' -d "$TEMPLATES_DIR"
+          rm -f templates.tpz
+          ls -la "$TEMPLATES_DIR/"
 
       # ========== 清理 extract 产物中的编辑器残留 ==========
       - name: Clean up editor-only addons from extracted files
@@ -500,9 +557,10 @@ jobs:
                       continue  # 删除之前 append 错位的行
                   out.append(ln)
               text = "\n".join(out)
-              if re.search(r'^\s*dotnet/project/assembly_name\s*=', text, re.M):
-                  text = re.sub(r'^\s*dotnet/project/assembly_name\s*=.*$',
-                                f'dotnet/project/assembly_name="{asm}"', text, count=1, flags=re.M)
+              if re.search(r'^\[dotnet\]\s*$', text, re.M):
+                  # 已有 [dotnet] 节：删掉节内旧 assembly_name，再在节头后写入（幂等）
+                  text = re.sub(r'^\s*project/assembly_name\s*=.*\n?', '', text, flags=re.M)
+                  text = re.sub(r'^\[dotnet\]\s*$', f'[dotnet]\n\nproject/assembly_name="{asm}"', text, count=1, flags=re.M)
               else:
                   text = text.rstrip() + f'\n\n[dotnet]\n\nproject/assembly_name="{asm}"\n'
               with open("project.godot", "w") as f:
@@ -515,7 +573,7 @@ jobs:
               if os.path.abspath(d) == os.path.abspath(game):
                   continue
               fn = os.path.basename(d)[:-4]
-              refs.append(f'    <Reference Include="{fn}">\n        <HintPath>{d}</HintPath>\n        <Private>true</Private>\n    </Reference>')
+              refs.append(f'    <Reference Include="{fn}" Condition="\'$(_IsSimRid)\' != \'true\'">\n        <HintPath>{d}</HintPath>\n        <Private>true</Private>\n    </Reference>')
           ref_xml = "\n".join(refs)
           csproj = f'''<Project Sdk="Godot.NET.Sdk/{sdk}">
             <PropertyGroup>
@@ -528,18 +586,21 @@ jobs:
               <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
               <NoWarn>CS2008</NoWarn>
               <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+              <!-- Godot iOS 导出固定额外 publish iossimulator-arm64/x64 两个切片（只为拼 xcframework，
+                   真机 IPA 不含）。模拟器切片不注入 19MB 游戏 dll，只编译空壳，省掉 2 次重型 NativeAOT -->
+              <_IsSimRid>$(RuntimeIdentifier.Contains('simulator'))</_IsSimRid>
               <!-- NativeAOT 隐含 PublishTrimmed=true，禁止显式 false（会导致 publish 失败，
                    历史 run 30678810153 证实）。防裁剪靠 TrimmerRootAssembly 下方 -->
             </PropertyGroup>
             <ItemGroup>
           {ref_xml}
-              <PrebuiltDll Include=".prebuilt/*.dll" />
+              <PrebuiltDll Include=".prebuilt/*.dll" Condition="'$(_IsSimRid)' != 'true'" />
               <TrimmerRootAssembly Include="{asm}" />
               <!-- System.IO.Hashing 经 ZLogger 反射/延迟加载使用，NativeAOT 静态分析
                    发现不了，必须 TrimmerRootAssembly 强制保留，否则运行时找不到 -->
-              <TrimmerRootAssembly Include="System.IO.Hashing" />
+              <TrimmerRootAssembly Include="System.IO.Hashing" Condition="'$(_IsSimRid)' != 'true'" />
             </ItemGroup>
-            <Target Name="CopyPrebuiltDlls" AfterTargets="CoreCompile" BeforeTargets="ILCompiler">
+            <Target Name="CopyPrebuiltDlls" AfterTargets="CoreCompile" BeforeTargets="ILCompiler" Condition="'$(_IsSimRid)' != 'true'">
               <!-- 用真游戏 dll 覆盖编译空壳：必须先覆盖 obj（IntermediateOutputPath），
                    否则 CopyFilesToOutputDirectory 会从 obj 把空壳复制到 bin 覆盖真 dll；
                    再覆盖 TargetDir 兜底，确保 ILC（NativeAOT）读取到的是含游戏类的真程序集 -->
@@ -582,39 +643,18 @@ jobs:
           ls -la *.csproj *.sln
           cd ..
 
-      - name: Manual dotnet publish verification
+      - name: Export Xcode project (project files only, we build manually)
         run: |
           set -euo pipefail
           cd recovered
-          echo "=== dotnet info ==="
-          which dotnet || echo "dotnet not in PATH"
-          dotnet --version || true
-          echo "=== manual publish (csproj validity + NativeAOT trigger) ==="
-          set +e
-          dotnet publish PlantsVsZombies.csproj -c ExportRelease -r ios-arm64 --self-contained true -p:GodotTargetPlatform=iOS -o /tmp/publish-manual-test -v:m
-          PUB_EXIT=$?
-          set -e
-          echo "PUBLISH_EXIT=$PUB_EXIT"
-          if [ -d /tmp/publish-manual-test ]; then
-            echo "=== publish output ==="
-            ls -la /tmp/publish-manual-test/ | head -40
-            echo "--- aotdata ---"
-            find /tmp/publish-manual-test -name "*.aotdata" | head -20
-          else
-            echo "no publish output dir"
-          fi
-
-      - name: Export Xcode project (ignore xcodebuild failure, we build manually)
-        run: |
-          set -euo pipefail
-          cd recovered
-          # Godot --export-release does two things:
-          #   1. Run dotnet publish (C# -> NativeAOT .aotdata) then generate .xcodeproj
-          #   2. Run xcodebuild archive (fails on unsigned builds due to signing conflict)
-          # We keep the FULL log so the publish stage is visible, then ignore step 2 failure.
+          # export_presets 设 application/export_project_only=true：
+          # Godot 只做 dotnet publish(NativeAOT) + 生成 .xcodeproj，不再跑注定失败的
+          # xcodebuild archive（未签名必失败，白白多编译一次）。
+          # 资源过滤为 "resources"+空列表：Godot 不再把 2 万个资源转换导出成 pck
+          # （该 pck 之后会被 PCKPacker 完整 pck 整个替换掉），只需要它的 project.binary。
           set +e
           set +o pipefail
-          godot --headless --verbose --export-release "iOS" ../PlantsVsZombiesHybrid.xcodeproj > /tmp/godot_export.log 2>&1
+          godot --headless --export-release "iOS" ../PlantsVsZombiesHybrid.xcodeproj > /tmp/godot_export.log 2>&1
           GODOT_EXIT=$?
           set -e
           set -o pipefail
@@ -629,7 +669,7 @@ jobs:
             ls -la
             exit 1
           fi
-          echo "xcodeproj generated (Godot exit=$GODOT_EXIT, xcodebuild archive failure is expected for unsigned builds)"
+          echo "xcodeproj generated (Godot exit=$GODOT_EXIT)"
           ls PlantsVsZombiesHybrid.xcodeproj/
           echo "======== C# artifacts in generated xcodeproj ========"
           find PlantsVsZombiesHybrid.xcodeproj -name "*.aotdata" -o -name "*.dll" -o -name "*.xcframework" 2>/dev/null | head -20 || true
@@ -708,7 +748,9 @@ jobs:
             build \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO > /tmp/xcodebuild.log 2>&1
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf > /tmp/xcodebuild.log 2>&1
           XCODE_EXIT=$?
           set -e
           set -o pipefail
@@ -934,6 +976,8 @@ jobs:
               | grep -v '^\.godot/editor/' \
               | grep -v '\.uid$' \
               | grep -v '^project\.binary$' \
+              | grep -v -E '\.(csproj|sln)$' \
+              | grep -v -E '^(gdre_export\.log|global\.json|export_presets\.cfg|\.engine_version)$' \
               > /tmp/pck_filelist.txt
             echo "filelist: $(wc -l < /tmp/pck_filelist.txt | tr -d ' ') files"
             echo "imported in list: $(grep -c '^\.godot/imported/' /tmp/pck_filelist.txt | tr -d ' ') files"
@@ -970,8 +1014,8 @@ jobs:
           path: xcodebuild.log
           retention-days: 7
 
-      - name: 保存阶段3产物（失败也保存）
-        if: always()
+      - name: 保存阶段3产物（仅 Release 上传失败时兜底）
+        if: failure() && steps.build-ipa.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
           name: stage-ipa
