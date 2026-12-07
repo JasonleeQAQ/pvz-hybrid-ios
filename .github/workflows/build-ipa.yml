@@ -654,12 +654,16 @@ jobs:
           # （该 pck 之后会被 PCKPacker 完整 pck 整个替换掉），只需要它的 project.binary。
           set +e
           set +o pipefail
-          godot --headless --export-release "iOS" ../PlantsVsZombiesHybrid.xcodeproj > /tmp/godot_export.log 2>&1
-          GODOT_EXIT=$?
+          # 每行加 [+秒] 相对时间戳，便于定位耗时阶段（扫描/类注册/dotnet publish x3/xcframework/打包）
+          godot --headless --export-release "iOS" ../PlantsVsZombiesHybrid.xcodeproj 2>&1 \
+            | perl -MTime::HiRes=time -ne 'BEGIN{$|=1;$t0=time} printf("[+%6.1fs] %s", time-$t0, $_)' > /tmp/godot_export.log
+          GODOT_EXIT=${PIPESTATUS[0]}
           set -e
           set -o pipefail
           echo "======== Godot export: dotnet/publish/aot key lines ========"
           grep -n -i "publish\|aotdata\|NativeAOT\|dotnet\|\.dll\b\|MSB\|error CS\|Failed to publish\|building solution\|Running:\|GodotTargetPlatform\|ExportRelease-ios" /tmp/godot_export.log | head -80 || true
+          echo "======== Godot export: phase timeline ========"
+          grep -E "Started|DONE" /tmp/godot_export.log | sed 's/\x1b\[[0-9;]*m//g' || true
           echo "======== Godot export: last 50 lines ========"
           tail -50 /tmp/godot_export.log
           cd ..
